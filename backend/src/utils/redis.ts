@@ -1,21 +1,23 @@
 import { createClient, RedisClientType } from 'redis';
 import logger from './logger';
 
-let redisClient: RedisClientType;
+let redisClient: RedisClientType | null = null;
 
-export async function connectRedis(): Promise<RedisClientType> {
+export async function connectRedis(): Promise<RedisClientType | null> {
   try {
     const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
     
     redisClient = createClient({
       url: redisUrl,
       socket: {
-        reconnectStrategy: (retries) => Math.min(retries * 50, 1000)
+        reconnectStrategy: (retries) => Math.min(retries * 50, 1000),
+        connectTimeout: 5000, // 5秒连接超时
       }
     });
 
     redisClient.on('error', (err) => {
-      logger.error('Redis客户端错误:', err);
+      logger.warn('Redis客户端错误，继续使用内存缓存:', err.message);
+      redisClient = null;
     });
 
     redisClient.on('connect', () => {
@@ -33,17 +35,28 @@ export async function connectRedis(): Promise<RedisClientType> {
     await redisClient.connect();
     return redisClient;
   } catch (error) {
-    logger.error('Redis连接失败:', error);
-    throw error;
+    logger.warn('Redis连接失败，将使用内存缓存:', error instanceof Error ? error.message : 'Unknown error');
+    redisClient = null;
+    return null;
   }
 }
 
-export function getRedisClient(): RedisClientType {
-  if (!redisClient) {
-    throw new Error('Redis客户端未初始化');
-  }
+export function getRedisClient(): RedisClientType | null {
   return redisClient;
 }
+
+// 内存缓存作为Redis的替代方案
+const memoryCache = new Map<string, { value: any; expire: number }>();
+
+// 清理过期的内存缓存
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, item] of memoryCache.entries()) {
+    if (item.expire < now) {
+      memoryCache.delete(key);
+    }
+  }
+}, 60000); // 每分钟清理一次
 
 // 缓存工具函数
 export const cache = {
@@ -51,9 +64,18 @@ export const cache = {
   async set(key: string, value: any, expireSeconds: number = 3600): Promise<void> {
     try {
       const client = getRedisClient();
-      await client.setEx(key, expireSeconds, JSON.stringify(value));
+      if (client) {
+        await client.setEx(key, expireSeconds, JSON.stringify(value));
+      } else {
+        // 使用内存缓存
+        const expire = Date.now() + (expireSeconds * 1000);
+        memoryCache.set(key, { value, expire });
+      }
     } catch (error) {
-      logger.error('Redis设置缓存失败:', { key, error });
+      logger.error('缓存设置失败:', { key, error });
+      // 如果Redis失败，尝试内存缓存
+      const expire = Date.now() + (expireSeconds * 1000);
+      memoryCache.set(key, { value, expire });
     }
   },
 
@@ -61,10 +83,26 @@ export const cache = {
   async get<T>(key: string): Promise<T | null> {
     try {
       const client = getRedisClient();
-      const value = await client.get(key);
-      return value ? JSON.parse(value) : null;
+      if (client) {
+        const value = await client.get(key);
+        return value ? JSON.parse(value) : null;
+      } else {
+        // 使用内存缓存
+        const item = memoryCache.get(key);
+        if (item && item.expire > Date.now()) {
+          return item.value;
+        } else {
+          memoryCache.delete(key);
+          return null;
+        }
+      }
     } catch (error) {
-      logger.error('Redis获取缓存失败:', { key, error });
+      logger.error('缓存获取失败:', { key, error });
+      // 如果Redis失败，尝试内存缓存
+      const item = memoryCache.get(key);
+      if (item && item.expire > Date.now()) {
+        return item.value;
+      }
       return null;
     }
   },
@@ -73,9 +111,14 @@ export const cache = {
   async del(key: string): Promise<void> {
     try {
       const client = getRedisClient();
-      await client.del(key);
+      if (client) {
+        await client.del(key);
+      } else {
+        memoryCache.delete(key);
+      }
     } catch (error) {
-      logger.error('Redis删除缓存失败:', { key, error });
+      logger.error('缓存删除失败:', { key, error });
+      memoryCache.delete(key);
     }
   },
 
@@ -83,12 +126,22 @@ export const cache = {
   async delPattern(pattern: string): Promise<void> {
     try {
       const client = getRedisClient();
-      const keys = await client.keys(pattern);
-      if (keys.length > 0) {
-        await client.del(keys);
+      if (client) {
+        const keys = await client.keys(pattern);
+        if (keys.length > 0) {
+          await client.del(keys);
+        }
+      } else {
+        // 内存缓存模式下的模式匹配删除
+        const regex = new RegExp(pattern.replace(/\*/g, '.*'));
+        for (const key of memoryCache.keys()) {
+          if (regex.test(key)) {
+            memoryCache.delete(key);
+          }
+        }
       }
     } catch (error) {
-      logger.error('Redis删除匹配缓存失败:', { pattern, error });
+      logger.error('缓存模式删除失败:', { pattern, error });
     }
   },
 
@@ -96,11 +149,17 @@ export const cache = {
   async exists(key: string): Promise<boolean> {
     try {
       const client = getRedisClient();
-      const result = await client.exists(key);
-      return result === 1;
+      if (client) {
+        const result = await client.exists(key);
+        return result === 1;
+      } else {
+        const item = memoryCache.get(key);
+        return item ? item.expire > Date.now() : false;
+      }
     } catch (error) {
-      logger.error('Redis检查缓存存在失败:', { key, error });
-      return false;
+      logger.error('缓存存在检查失败:', { key, error });
+      const item = memoryCache.get(key);
+      return item ? item.expire > Date.now() : false;
     }
   }
 };

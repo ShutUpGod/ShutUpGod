@@ -113,7 +113,7 @@ app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
 }));
 
 // 健康检查
-app.get('/health', (req, res) => {
+app.get('/health', (_req, res) => {
   res.status(200).json({
     status: 'ok',
     timestamp: new Date().toISOString(),
@@ -146,9 +146,13 @@ app.use(errorHandler);
 // 启动服务器
 async function startServer() {
   try {
-    // 连接Redis
-    await connectRedis();
-    logger.info('Redis连接成功');
+    // 尝试连接Redis（可选）
+    const redisClient = await connectRedis();
+    if (redisClient) {
+      logger.info('✅ Redis连接成功');
+    } else {
+      logger.info('⚠️  Redis连接失败，使用内存缓存');
+    }
 
     app.listen(PORT, () => {
       logger.info(`🚀 园林工程管理系统服务器启动成功`);
@@ -156,6 +160,7 @@ async function startServer() {
       logger.info(`📚 API文档: http://localhost:${PORT}/api-docs`);
       logger.info(`🏥 健康检查: http://localhost:${PORT}/health`);
       logger.info(`🌍 环境: ${process.env.NODE_ENV || 'development'}`);
+      logger.info(`💾 数据库: SQLite (开发环境)`);
     });
   } catch (error) {
     logger.error('服务器启动失败:', error);
